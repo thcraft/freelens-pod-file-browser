@@ -31,13 +31,14 @@ export const podFiles = {
     invoke<FileContent>(IpcChannel.readFile, target, path, encoding),
   writeFile: (target: PodTarget, path: string, content: string, encoding: TextEncoding) =>
     invoke<void>(IpcChannel.writeFile, target, path, content, encoding),
-  uploadData: (target: PodTarget, path: string, data: Uint8Array) =>
-    invoke<void>(IpcChannel.uploadData, target, path, data),
+  uploadData: (target: PodTarget, path: string, data: Uint8Array, transferId: string) =>
+    invoke<UploadResult>(IpcChannel.uploadData, target, path, data, transferId),
   pickUploadFiles: () => invoke<LocalFile[]>(IpcChannel.pickUploadFiles),
-  uploadFiles: (target: PodTarget, directory: string, files: string[]) =>
-    invoke<UploadResult>(IpcChannel.uploadFiles, target, directory, files),
+  uploadFiles: (target: PodTarget, directory: string, files: string[], transferId: string) =>
+    invoke<UploadResult>(IpcChannel.uploadFiles, target, directory, files, transferId),
   download: (target: PodTarget, items: DownloadItem[], transferId: string) =>
     invoke<DownloadResult>(IpcChannel.download, target, items, transferId),
+  cancelTransfer: (transferId: string) => invoke<void>(IpcChannel.cancelTransfer, transferId),
   createFile: (target: PodTarget, path: string) => invoke<void>(IpcChannel.createFile, target, path),
   makeDirectory: (target: PodTarget, path: string) => invoke<void>(IpcChannel.makeDirectory, target, path),
   rename: (target: PodTarget, from: string, to: string) => invoke<void>(IpcChannel.rename, target, from, to),

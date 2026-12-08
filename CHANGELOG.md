@@ -3,6 +3,17 @@
 The release workflow copies the section of the released version into the GitHub release notes.
 Add a section `## <version> (<date>)` and set the same version in `package.json` before tagging `v<version>`.
 
+## 0.6.0 (2026-12-08)
+
+- **Upload progress.** Uploads show their progress next to the toolbar, as downloads do. A file now uploads in chunks
+  of 8 MiB, each checked and sent again when its transfer breaks off, so that a proxy in front of the Kubernetes API
+  server no longer breaks large uploads either.
+- **Cancel.** A **Cancel** button next to the progress stops an upload or a download. A cancelled upload leaves the file
+  in the container as it was; of several files, those uploaded before stay.
+- **Resume a download.** A file download that fails or is cancelled keeps its `.part` file. Download the same file to
+  the same place again, and Freelens asks whether to resume it or start over, as long as the file in the container has
+  not changed. Folder downloads start over.
+
 ## 0.5.1 (2026-11-09)
 
 - **Dialog titles show in the light theme.** The title of the editor, of Permissions and of the name prompts took the

@@ -64,6 +64,8 @@ export interface RunOptions {
    * `KUBECTL_REMOTE_COMMAND_WEBSOCKETS=false` selects. Defaults to the one that last worked on the cluster.
    */
   websockets?: boolean;
+  /** Kills kubectl and fails with TransferCancelled when aborted; `output` and a stream `input` are destroyed. */
+  signal?: AbortSignal;
 }
 
 export interface RunResult {
@@ -95,8 +97,18 @@ export function isStreamFailure(result: RunResult) {
   );
 }
 
+/** The user cancelled the transfer. */
+export class TransferCancelled extends Error {
+  constructor() {
+    super("The transfer was cancelled");
+  }
+}
+
 export async function runKubectl(clusterId: string, args: string[], options: RunOptions): Promise<RunResult> {
   const context = await getContext(clusterId);
+  if (options.signal?.aborted) {
+    throw new TransferCancelled();
+  }
   const { kubectl } = context;
   const websockets = options.websockets ?? !prefersSpdy(clusterId);
   const env = websockets ? context.env : { ...context.env, KUBECTL_REMOTE_COMMAND_WEBSOCKETS: "false" };
@@ -112,15 +124,34 @@ export async function runKubectl(clusterId: string, args: string[], options: Run
     const stderr: Buffer[] = [];
     let settled = false;
 
+    const settle = () => {
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", cancel);
+    };
+
     const fail = (error: Error) => {
       if (!settled) {
-        settled = true;
-        clearTimeout(timer);
+        settle();
         child.kill();
         forgetContext(clusterId);
         reject(error);
       }
     };
+
+    // A cancelled transfer is no failure of the cluster, so the context stays.
+    function cancel() {
+      if (!settled) {
+        settle();
+        child.kill();
+        options.output?.destroy();
+        if (options.input && !(options.input instanceof Uint8Array)) {
+          options.input.destroy();
+        }
+        reject(new TransferCancelled());
+      }
+    }
+    options.signal?.addEventListener("abort", cancel, { once: true });
 
     const timer = options.timeoutMs
       ? setTimeout(
@@ -154,8 +185,7 @@ export async function runKubectl(clusterId: string, args: string[], options: Run
       if (settled) {
         return;
       }
-      settled = true;
-      clearTimeout(timer);
+      settle();
       const finish = () =>
         resolve({ stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr).toString("utf8"), code: code ?? -1 });
       if (options.output && !options.output.writableFinished) {

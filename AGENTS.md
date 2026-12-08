@@ -150,6 +150,7 @@ src/
   main/index.ts                   # Main entry (Main.LensExtension): IPC handlers, open/save dialogs, picked files
   main/kubectl.ts                 # Runs the host's kubectl with the cluster's environment; exec and sh -c arguments
   main/pod-fs.ts                  # The container scripts (POSIX sh) and the file operations built on them
+  main/partial-downloads.ts       # The part files of unfinished downloads, kept in the extension's folder for a resume
   main/encoding.ts                # Default encoding, binary detection, decoding and encoding with iconv-lite
   main/local-names.ts             # Local file names for downloads that Windows accepts
   main/update-check.ts            # Daily check of the npm registry and the system notification of a new version
@@ -215,11 +216,36 @@ Every operation is a POSIX `sh` script in `src/main/pod-fs.ts`, run as
   target only when the count matches, so a transfer that breaks off leaves the
   target as it was. It writes into the target rather than renaming over it, to
   keep owner, mode and hard links.
+- **Uploads go in chunks.** `UPLOAD_BEGIN_SCRIPT` creates a `mktemp` file
+  next to the target, `UPLOAD_CHUNK_SCRIPT` writes each chunk of `CHUNK_SIZE`
+  into it with `dd seek=`, which truncates the file where the chunk starts, so a
+  chunk written again replaces what a broken attempt left, and checks the size;
+  `UPLOAD_COMMIT_SCRIPT` writes it into the target. Without `dd` or `mktemp`
+  the upload is one `WRITE_SCRIPT` stream, its progress counted on the way into
+  kubectl (`countBytes`). The commit is not cancelled: kubectl killed while it
+  writes the target would leave the target half written.
 - **Downloads are staged locally** in a `.part` file that is renamed over the
   chosen file only when complete. A file downloads in chunks of `CHUNK_SIZE`
   (8 MiB) read with `dd` (`CHUNK_SCRIPT`), one `kubectl exec` each, checked for
   its length and read up to `CHUNK_ATTEMPTS` times; main broadcasts the progress
-  (`transfer-progress`) after every chunk. A folder is one `tar` stream.
+  (`transfer-progress`) after every chunk, of uploads as well. A folder is one
+  `tar` stream.
+- **Downloads resume.** The part file of a chunked download is
+  `<file>.part` (another name when a file of that name exists that no download
+  left), and `PartialDownloads` keeps it, with the cluster, namespace, path,
+  size and modification time of the file in the container, in
+  `partial-downloads.json` of `getExtensionFileFolder()`. A download that fails
+  or is cancelled leaves it, unless it holds no whole block of 64 KiB. A later
+  download of the same file to the same local file asks (`askResume`, a message
+  box of main) whether to resume, when size and time match; it then compares
+  the last whole block with the container (`partMatches`) and starts over when
+  it differs.
+- **Cancel.** The renderer names every transfer (`startTransfer`), and
+  `cancel-transfer` aborts its `AbortController` in main (`track`); a cancel
+  that comes before the transfer starts is remembered (`cancelledEarly`).
+  `runKubectl` takes the `signal`, kills kubectl and fails with
+  `TransferCancelled`, without dropping the cluster's context, and the handlers
+  answer with `cancelled: true` and what was done before.
 - **WebSockets or SPDY.** kubectl 1.30 and newer run exec over WebSockets, and
   some proxies in front of the API server cut a WebSocket during a large
   transfer ("error reading from error stream: read message"). `transfer()`
@@ -284,7 +310,7 @@ shows the status that main reports over IPC (`update-status`,
   (`lastValues`): "Browse files" in the pod menu and the pod details navigate with `podFilesPageValues()`, which adds
   a tab to them or activates the one that shows the pod, and the page opened without params, from the sidebar,
   restores them with `replaceHistory`, so that Back does not lead to the empty page. Main broadcasts the progress of
-  a download to every frame with the id that the browser gave it, and a browser shows only its own.
+  a transfer to every frame with the id that the browser gave it, and a browser shows only its own.
 - The host keeps the `PageParam`s of a page for the life of the frame, keyed by extension and page id
   (`extension-page-parameters.injectable.ts` of Freelens), so after the extension is updated in place, from npm or by
   a rebuild, the page still gets the params of the version that loaded first. A param added in a later version is
@@ -806,6 +832,7 @@ against a cluster with a pod whose container has a shell, preferably one with
 BusyBox (such as `busybox` or an Alpine image) and one with GNU coreutils
 (such as Debian), since the container scripts must work on both. Check
 listing, download of a file and of a folder, upload by dialog and by drop,
+Cancel of an upload and of a download, resuming a cancelled download,
 editing a UTF-8 file and a Windows-1250 file, Permissions, rename and delete,
 in the page and in the pod details.
 

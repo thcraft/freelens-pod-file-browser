@@ -15,6 +15,7 @@ export const IpcChannel = {
   checkForUpdates: "check-for-updates",
   installUpdate: "install-update",
   transferProgress: "transfer-progress",
+  cancelTransfer: "cancel-transfer",
 } as const;
 
 export interface PodTarget {
@@ -103,9 +104,11 @@ export interface DownloadItem {
 export interface DownloadResult {
   /** Local files written; empty when the user cancelled the dialog. */
   saved: string[];
+  /** The user cancelled the download; `saved` has the items saved before. */
+  cancelled?: boolean;
 }
 
-/** Broadcast by main while a file downloads, after every chunk. */
+/** Broadcast by main while a file downloads or uploads, after every chunk. */
 export interface TransferProgressEvent {
   /** The transfer, as the renderer that started it named it. */
   id: string;
@@ -116,6 +119,8 @@ export interface TransferProgressEvent {
 
 export interface UploadResult {
   uploaded: string[];
+  /** The user cancelled the upload; `uploaded` has the files uploaded before. */
+  cancelled?: boolean;
 }
 
 export interface FileAttributes {

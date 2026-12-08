@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -13,6 +13,9 @@ import {
   READ_SCRIPT,
   RENAME_SCRIPT,
   TAR_SCRIPT,
+  UPLOAD_BEGIN_SCRIPT,
+  UPLOAD_CHUNK_SCRIPT,
+  UPLOAD_COMMIT_SCRIPT,
   WRITE_SCRIPT,
 } from "./pod-fs";
 
@@ -164,7 +167,7 @@ describe.skipIf(!hasShell)("the container scripts", () => {
 
     const info = sh(FILE_INFO_SCRIPT, [`${root}/blocks.bin`]);
     expect(info.code).toBe(0);
-    expect(info.stdout.toString("utf8").trim()).toBe("200000 dd");
+    expect(info.stdout.toString("utf8").trim()).toMatch(/^200000 dd \d+$/);
 
     const chunk = sh(CHUNK_SCRIPT, [`${root}/blocks.bin`, "1", "2"]);
     expect(chunk.code).toBe(0);
@@ -176,5 +179,48 @@ describe.skipIf(!hasShell)("the container scripts", () => {
 
   it("refuses the size of a directory", () => {
     expect(sh(FILE_INFO_SCRIPT, [`${root}/dir with space`]).code).toBe(4);
+  });
+
+  it("uploads in chunks through a temporary file next to the target", () => {
+    writeFileSync(path.join(root, "chunked.bin"), "old content");
+    const bytes = Buffer.from(Array.from({ length: 65536 + 3 }, (_, i) => (i * 7) % 256));
+
+    const begin = sh(UPLOAD_BEGIN_SCRIPT, [`${root}/chunked.bin`]);
+    expect(begin.code).toBe(0);
+    const staged = begin.stdout.toString("utf8").trim();
+    expect(staged.startsWith(`${root}/.pod-file-browser.`)).toBe(true);
+
+    const chunk = (block: string, data: Buffer, size: number) =>
+      spawnSync("sh", ["-c", UPLOAD_CHUNK_SCRIPT, "sh", staged, block, String(size)], { input: data });
+    expect(chunk("0", bytes.subarray(0, 65536), 65536).status).toBe(0);
+    expect(chunk("1", bytes.subarray(65536), bytes.length).status).toBe(0);
+    // A chunk written again replaces what follows it.
+    expect(chunk("0", bytes.subarray(0, 65536), 65536).status).toBe(0);
+    expect(chunk("1", bytes.subarray(65536, 65537), bytes.length).status).toBe(6);
+    expect(chunk("1", bytes.subarray(65536), bytes.length).status).toBe(0);
+
+    expect(sh(UPLOAD_COMMIT_SCRIPT, [staged, `${root}/chunked.bin`, String(bytes.length)]).code).toBe(0);
+    expect(readFileSync(path.join(root, "chunked.bin")).equals(bytes)).toBe(true);
+    expect(existsSync(staged)).toBe(false);
+  });
+
+  it("keeps the target as it was when the temporary file is short, and removes it", () => {
+    writeFileSync(path.join(root, "short.txt"), "original");
+    const staged = sh(UPLOAD_BEGIN_SCRIPT, [`${root}/short.txt`])
+      .stdout.toString("utf8")
+      .trim();
+    writeFileSync(staged, "partial");
+
+    const result = sh(UPLOAD_COMMIT_SCRIPT, [staged, `${root}/short.txt`, "100"]);
+    expect(result.code).toBe(6);
+    expect(result.stderr).toContain("7 of 100 bytes");
+    expect(readFileSync(path.join(root, "short.txt"), "utf8")).toBe("original");
+    expect(existsSync(staged)).toBe(false);
+  });
+
+  it("refuses a chunk when the temporary file is gone", () => {
+    const result = sh(UPLOAD_CHUNK_SCRIPT, [`${root}/.pod-file-browser.gone`, "0", "5"], "hello");
+    expect(result.code).toBe(6);
+    expect(existsSync(path.join(root, ".pod-file-browser.gone"))).toBe(false);
   });
 });

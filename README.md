@@ -22,9 +22,11 @@ folders, and drag files in or save them out.
 - **Tabs.** The page opens as many tabs as you need, each with its own namespace, pod, container and folder.
 - **Browse.** Sizes, modification times, permissions, owners and symlink targets; sorting, filter and hidden files.
   Click a segment of the path to go there, or click the path bar to type a path.
-- **Download** files, and folders as `.tar.gz`; several items at once into a folder.
+- **Download** files, and folders as `.tar.gz`; several items at once into a folder. A file download that fails or
+  is cancelled can be resumed: download the file to the same place again and choose **Resume**.
 - **Upload** through a file dialog or by dropping files on the listing. Existing files are only replaced after you
-  confirm, and an upload that breaks off leaves the file in the container as it was.
+  confirm, and an upload that breaks off or is cancelled leaves the file in the container as it was.
+- **Progress and Cancel.** Uploads and downloads show their progress next to the toolbar, with a **Cancel** button.
 - **Edit text files** (up to 2 MiB) in the Monaco editor of Freelens. Files open as UTF-8; a file in another encoding
   opens read only until you pick its encoding (Windows-1250, ISO-8859-2, CP852, Windows-1252, ISO-8859-1,
   ISO-8859-15, Windows-1251, KOI8-R, UTF-16), and is then saved back in it. Binary files are recognised from their
@@ -62,7 +64,8 @@ The screenshots show demo pods in a local minikube cluster.
   written to work with BusyBox as well as a full userland. Images without a shell, such as distroless ones, cannot be
   browsed; attach an ephemeral debug container with a shell to the pod and browse that one instead.
 - `stat` for sizes, times and permissions (the listing works without it, with names only), `tar` for downloading
-  folders, `mktemp` for safe uploads (without it, data is written into the file directly and checked afterwards).
+  folders, `mktemp` for safe uploads (without it, data is written into the file directly and checked afterwards), `dd`
+  for transfers in chunks (without it, a file goes in one stream, and a download cannot be resumed).
 - Kubernetes permissions to list pods and to create `pods/exec` in the namespace. Changing the owner usually needs the
   container to run as root.
 
@@ -117,9 +120,14 @@ and the kubectl version are the same as in the Freelens terminal.
   announced number of bytes arrived. Writing into the target, rather than renaming over it, keeps its owner, mode and
   hard links. If the connection breaks off hard, a hidden `.pod-file-browser.XXXXXX` file may be left next to the
   target.
-- Files download in chunks of 8 MiB (with `dd` in the container), each in a `kubectl exec` of its own, checked for its
-  length and read again when it breaks off; without `dd` a file comes in one stream. Downloads write a `.part` file next
-  to the chosen file and rename it once complete.
+- Files upload and download in chunks of 8 MiB (with `dd` in the container), each in a `kubectl exec` of its own,
+  checked for its length and sent or read again when it breaks off; without `dd` a file goes in one stream. Cancel stops
+  kubectl; an upload that is already writing its temporary file into the target finishes first.
+- Downloads write a `.part` file next to the chosen file and rename it once complete. The `.part` file of a file
+  download that fails or is cancelled stays. When the same file is downloaded to the same place again and the file in
+  the container still has the same size and modification time, Freelens asks whether to resume it or start over; the
+  last 64 KiB already downloaded are compared with the container before it continues. The extension remembers these
+  downloads in `partial-downloads.json` in its folder of the Freelens profile. A folder download is not resumed.
 - kubectl 1.30 and newer run `kubectl exec` over WebSockets, which some proxies in front of the API server cut during a
   large transfer. When that happens, the transfer is repeated over SPDY (`KUBECTL_REMOTE_COMMAND_WEBSOCKETS=false`), and
   the cluster keeps using SPDY until Freelens restarts.

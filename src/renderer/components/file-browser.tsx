@@ -66,8 +66,11 @@ export function FileBrowser({ target, path, onNavigate, compact = false }: FileB
   const [sort, setSort] = useState<{ column: SortColumn; descending: boolean }>({ column: "name", descending: false });
   const [busy, setBusy] = useState<string>();
   const [progress, setProgress] = useState<TransferProgressEvent>();
-  // The download of the action that runs, so that a browser shows the progress of its own download only.
+  // The transfer of the action that runs, so that a browser shows the progress of its own transfer only, and the
+  // state that shows its Cancel button.
   const transferRef = useRef<string | undefined>(undefined);
+  const [transfer, setTransfer] = useState<string>();
+  const [cancelling, setCancelling] = useState(false);
   // Set at once, unlike the state, so that a second action started in the same tick finds it set.
   const busyRef = useRef(false);
   const [dragOver, setDragOver] = useState(false);
@@ -121,7 +124,7 @@ export function FileBrowser({ target, path, onNavigate, compact = false }: FileB
     return sortEntries(entries, sort.column, sort.descending);
   }, [listing, showHidden, filter, sort]);
 
-  // Main reports the progress of a download after every chunk, to every frame; only the browser that started it
+  // Main reports the progress of a transfer after every chunk, to every frame; only the browser that started it
   // shows it.
   useEffect(
     () =>
@@ -153,8 +156,26 @@ export function FileBrowser({ target, path, onNavigate, compact = false }: FileB
     } finally {
       busyRef.current = false;
       transferRef.current = undefined;
+      setTransfer(undefined);
+      setCancelling(false);
       setBusy(undefined);
       reload();
+    }
+  };
+
+  /** Names the transfer of the running action, so that its progress shows and it can be cancelled. */
+  const startTransfer = () => {
+    const transferId = Math.random().toString(36).slice(2);
+    transferRef.current = transferId;
+    setTransfer(transferId);
+    return transferId;
+  };
+
+  const cancelTransfer = () => {
+    const transferId = transferRef.current;
+    if (transferId) {
+      setCancelling(true);
+      podFiles.cancelTransfer(transferId).catch((error: unknown) => Notifications.error(message(error)));
     }
   };
 
@@ -177,6 +198,14 @@ export function FileBrowser({ target, path, onNavigate, compact = false }: FileB
   const uploaded = (names: string[]) =>
     names.length === 1 ? `Uploaded ${names[0]}` : `Uploaded ${names.length} files`;
 
+  const notifyUploaded = (names: string[], cancelled: boolean | undefined) => {
+    if (!cancelled) {
+      Notifications.ok(uploaded(names));
+    } else {
+      Notifications.info(names.length === 0 ? "Upload cancelled" : `Upload cancelled. ${uploaded(names)}`);
+    }
+  };
+
   const upload = async () => {
     if (!ready) {
       return;
@@ -191,10 +220,11 @@ export function FileBrowser({ target, path, onNavigate, compact = false }: FileB
           target,
           currentPath,
           files.map((file) => file.path),
+          startTransfer(),
         );
         const names = result.uploaded.map(baseName);
         selectAfterReload.current = names;
-        Notifications.ok(uploaded(names));
+        notifyUploaded(names, result.cancelled);
       });
     } catch (error) {
       Notifications.error(message(error));
@@ -216,16 +246,23 @@ export function FileBrowser({ target, path, onNavigate, compact = false }: FileB
       return;
     }
     await run("Uploading", async () => {
+      const transferId = startTransfer();
       const names: string[] = [];
+      let cancelled: boolean | undefined;
       try {
         for (const file of files) {
-          await podFiles.uploadData(target, joinPath(currentPath, file.name), new Uint8Array(await file.arrayBuffer()));
+          const data = new Uint8Array(await file.arrayBuffer());
+          const result = await podFiles.uploadData(target, joinPath(currentPath, file.name), data, transferId);
+          cancelled = result.cancelled;
+          if (cancelled) {
+            break;
+          }
           names.push(file.name);
         }
       } finally {
         selectAfterReload.current = names;
       }
-      Notifications.ok(uploaded(names));
+      notifyUploaded(names, cancelled);
     });
   };
 
@@ -234,15 +271,25 @@ export function FileBrowser({ target, path, onNavigate, compact = false }: FileB
       return;
     }
     await run("Downloading", async () => {
-      const transferId = Math.random().toString(36).slice(2);
-      transferRef.current = transferId;
       const result = await podFiles.download(
         target,
         entries.map((entry) => ({ path: joinPath(currentPath, entry.name), isDirectory: isDirectoryLike(entry) })),
-        transferId,
+        startTransfer(),
       );
-      if (result.saved.length > 0) {
-        Notifications.ok(result.saved.length === 1 ? `Saved ${result.saved[0]}` : `Saved ${result.saved.length} items`);
+      const saved = result.saved.length === 1 ? `Saved ${result.saved[0]}` : `Saved ${result.saved.length} items`;
+      if (result.cancelled) {
+        const resumable = entries.some((entry) => !isDirectoryLike(entry));
+        Notifications.info(
+          [
+            "Download cancelled.",
+            result.saved.length > 0 ? saved : "",
+            resumable ? "Download a file to the same place again to resume it." : "",
+          ]
+            .filter(Boolean)
+            .join(" "),
+        );
+      } else if (result.saved.length > 0) {
+        Notifications.ok(saved);
       }
     });
   };
@@ -434,6 +481,14 @@ export function FileBrowser({ target, path, onNavigate, compact = false }: FileB
             {progress && progress.total > 0
               ? ` ${baseName(progress.path)}: ${formatSize(progress.done)} of ${formatSize(progress.total)} (${Math.floor((progress.done / progress.total) * 100)} %)`
               : "..."}
+            {transfer ? (
+              <Button
+                primary
+                label={cancelling ? "Cancelling..." : "Cancel"}
+                disabled={cancelling}
+                onClick={cancelTransfer}
+              />
+            ) : null}
           </span>
         ) : null}
       </div>

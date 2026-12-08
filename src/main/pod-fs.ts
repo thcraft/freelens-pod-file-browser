@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { createReadStream, createWriteStream, type WriteStream } from "node:fs";
-import { open, rename, rm, stat } from "node:fs/promises";
+import { type FileHandle, open, rename, rm, stat } from "node:fs/promises";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 import {
@@ -29,7 +30,9 @@ import {
   type RunResult,
   runKubectl,
   shellCommand,
+  TransferCancelled,
 } from "./kubectl";
+import { type PartialDownload, PartialDownloads } from "./partial-downloads";
 
 const QUICK_TIMEOUT_MS = 60_000;
 // Enough to tell a binary file by its NUL bytes; most binary formats have some in their header.
@@ -114,13 +117,15 @@ if [ -n "$mode" ]; then
 fi
 `;
 const CAT_SCRIPT = `cat -- "$1"`;
-// The size of a regular file, and "dd" when the container has it for reading the file in chunks.
+// The size of a regular file, "dd" when the container has it for reading the file in chunks, and the time of its last
+// change ("-" without stat), which tells whether a partial download of it can be resumed.
 export const FILE_INFO_SCRIPT = `
 [ -f "$1" ] || { echo "not a regular file: $1" >&2; exit 4; }
 [ -r "$1" ] || { echo "permission denied: $1" >&2; exit 4; }
 s=$(stat -c %s -- "$1" 2>/dev/null) || s=$(wc -c < "$1")
 if command -v dd >/dev/null 2>&1; then d=dd; else d=-; fi
-printf '%s %s\\n' "$s" "$d"
+m=$(stat -c %Y -- "$1" 2>/dev/null) || m=-
+printf '%s %s %s\\n' "$s" "$d" "$m"
 `;
 const CHUNK_BLOCK_SIZE = 64 * 1024;
 const CHUNK_SIZE = 8 * 1024 * 1024;
@@ -129,8 +134,77 @@ const CHUNK_TIMEOUT_MS = 5 * 60_000;
 // $1: the file, $2: the first block, $3: the number of blocks, in blocks of CHUNK_BLOCK_SIZE bytes.
 export const CHUNK_SCRIPT = `dd if="$1" bs=${CHUNK_BLOCK_SIZE} skip="$2" count="$3" 2>/dev/null`;
 
-/** Bytes done of the total, after every chunk of a download. */
+// Uploads go in chunks as well. $1: the target. Prints the path of a new temporary file next to the target, or nothing
+// when the container has no dd or no mktemp, or the directory takes no new file; the upload then goes in one stream
+// through WRITE_SCRIPT.
+export const UPLOAD_BEGIN_SCRIPT = `
+command -v dd >/dev/null 2>&1 || exit 0
+t=$(mktemp "\${1%/*}/.pod-file-browser.XXXXXX" 2>/dev/null) || exit 0
+printf '%s\\n' "$t"
+`;
+// $1: the temporary file, $2: the first block of the chunk, $3: the size of the file with the chunk. dd truncates the
+// file where the chunk starts, so a chunk written again after a failed attempt replaces what that attempt left.
+export const UPLOAD_CHUNK_SCRIPT = `
+[ -f "$1" ] || { echo "the temporary file $1 is gone" >&2; exit 6; }
+e=$(dd of="$1" bs=${CHUNK_BLOCK_SIZE} seek="$2" 2>&1) || { echo "$e" >&2; exit 7; }
+s=$(( $(wc -c < "$1") ))
+[ "$s" -eq "$3" ] || { echo "the transfer broke off: $s of $3 bytes arrived" >&2; exit 6; }
+`;
+// $1: the temporary file, $2: the target, $3: the size of the file. Writes into the target rather than renaming over
+// it, as WRITE_SCRIPT does, and removes the temporary file in any case.
+export const UPLOAD_COMMIT_SCRIPT = `
+t=$1; f=$2; n=$3
+trap 'rm -f -- "$t"' EXIT
+s=$(( $(wc -c < "$t") ))
+[ "$s" -eq "$n" ] || { echo "the transfer broke off: $s of $n bytes arrived; $f is unchanged" >&2; exit 6; }
+cat -- "$t" > "$f"
+`;
+const UPLOAD_ABORT_SCRIPT = `rm -f -- "$1"`;
+
+/** Bytes done of the total, after every chunk of a transfer. */
 export type TransferProgress = (done: number, total: number) => void;
+
+/** What to do with the part of a file that an earlier download left. */
+export type ResumeChoice = "resume" | "restart" | "cancel";
+
+export interface TransferOptions {
+  onProgress?: TransferProgress;
+  /** Cancels the transfer, which then fails with TransferCancelled. */
+  signal?: AbortSignal;
+}
+
+export interface DownloadOptions extends TransferOptions {
+  /**
+   * Asked when an earlier download of the same file to the same local file left `done` bytes of it; without it the
+   * download starts over.
+   */
+  askResume?: (partial: PartialDownload, done: number) => Promise<ResumeChoice>;
+}
+
+// How often a transfer in one stream reports its progress.
+const STREAM_PROGRESS_MS = 250;
+
+/** Passes the data on and reports how much of it passed, for a transfer in one stream. */
+function countBytes(total: number, onProgress: TransferProgress | undefined) {
+  let done = 0;
+  let reported = 0;
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      done += chunk.length;
+      if (onProgress && (done === total || Date.now() - reported >= STREAM_PROGRESS_MS)) {
+        reported = Date.now();
+        onProgress(done, total);
+      }
+      callback(null, chunk);
+    },
+  });
+}
+
+function* blocks(data: Uint8Array) {
+  for (let offset = 0; offset < data.byteLength; offset += CHUNK_BLOCK_SIZE) {
+    yield data.subarray(offset, offset + CHUNK_BLOCK_SIZE);
+  }
+}
 // $1: the parent directory, $2: the name. A symlink to a directory is followed (cd -P), so that the archive holds
 // the directory it points to, under that directory's own name.
 export const TAR_SCRIPT = `cd -- "$1" && cd -P -- "$2" && n=$(pwd -P) && cd .. && tar cf - "./\${n##*/}"`;
@@ -208,7 +282,14 @@ export function parseListing(output: string, requestedPath: string): DirectoryLi
 }
 
 export class PodFileSystem {
-  constructor(private readonly cwd: string) {}
+  // The local files that a download writes now, so that a second download of the same one does not write into its
+  // part file.
+  private readonly downloading = new Set<string>();
+
+  constructor(
+    private readonly cwd: string,
+    private readonly partials = new PartialDownloads(),
+  ) {}
 
   // Listing, reading, renaming and the like answer within seconds; a minute is a hung exec or API server. Deleting
   // and changing a whole tree take as long as the tree needs, so they pass no timeout.
@@ -218,10 +299,12 @@ export class PodFileSystem {
     args: string[],
     action: string,
     timeoutMs: number | undefined = QUICK_TIMEOUT_MS,
+    signal?: AbortSignal,
   ) {
     const result = await runKubectl(target.clusterId, execArgs(target, shellCommand(script, args)), {
       cwd: this.cwd,
       timeoutMs,
+      signal,
     });
     if (result.code !== 0) {
       throw describeFailure(result, action);
@@ -305,19 +388,122 @@ export class PodFileSystem {
     }
   }
 
-  async uploadLocalFile(target: PodTarget, localPath: string, remotePath: string) {
+  async uploadLocalFile(target: PodTarget, localPath: string, remotePath: string, options: TransferOptions = {}) {
     const info = await stat(localPath);
     if (!info.isFile()) {
       throw new RemoteError(`${localPath} is not a file`);
     }
-    const result = await this.transfer(
-      target,
-      execArgs(target, shellCommand(WRITE_SCRIPT, [remotePath, String(info.size)]), true),
-      () => ({ cwd: this.cwd, input: createReadStream(localPath) }),
-    );
-    if (result.code !== 0) {
-      throw describeFailure(result, `Cannot upload ${localPath} to ${remotePath}`);
+    const handle = await open(localPath, "r");
+    try {
+      await this.upload(target, remotePath, info.size, options, `Cannot upload ${localPath} to ${remotePath}`, {
+        chunk: async (offset, length) => {
+          const buffer = Buffer.alloc(length);
+          const { bytesRead } = await handle.read(buffer, 0, length, offset);
+          if (bytesRead !== length) {
+            throw new RemoteError(`Cannot upload ${localPath}: it got shorter during the upload`);
+          }
+          return buffer;
+        },
+        stream: () => createReadStream(localPath),
+      });
+    } finally {
+      await handle.close();
     }
+  }
+
+  async uploadBytes(target: PodTarget, remotePath: string, data: Uint8Array, options: TransferOptions = {}) {
+    await this.upload(target, remotePath, data.byteLength, options, `Cannot upload ${remotePath}`, {
+      chunk: async (offset, length) => data.subarray(offset, offset + length),
+      stream: () => Readable.from(blocks(data)),
+    });
+  }
+
+  /**
+   * Uploads in chunks of CHUNK_SIZE bytes into a temporary file next to the target, each written with dd in a
+   * kubectl exec of its own, checked for its size and written again when it did not arrive whole; the temporary file
+   * is then written into the target. Without dd or mktemp the file goes in one stream through WRITE_SCRIPT.
+   */
+  private async upload(
+    target: PodTarget,
+    remotePath: string,
+    size: number,
+    { onProgress, signal }: TransferOptions,
+    action: string,
+    source: { chunk: (offset: number, length: number) => Promise<Uint8Array>; stream: () => Readable },
+  ) {
+    const staged = (await this.exec(target, UPLOAD_BEGIN_SCRIPT, [remotePath], action, QUICK_TIMEOUT_MS, signal))
+      .toString("utf8")
+      .trim();
+
+    if (staged === "") {
+      onProgress?.(0, size);
+      const result = await this.transfer(
+        target,
+        execArgs(target, shellCommand(WRITE_SCRIPT, [remotePath, String(size)]), true),
+        () => {
+          const stream = source.stream();
+          const input = stream.pipe(countBytes(size, onProgress));
+          // A cancelled transfer destroys the input; the file it reads is closed with it.
+          input.once("close", () => stream.destroy());
+          return { cwd: this.cwd, input, signal };
+        },
+      );
+      if (result.code !== 0) {
+        throw describeFailure(result, action);
+      }
+      return;
+    }
+    if (!staged.startsWith("/") || !staged.includes("/.pod-file-browser.")) {
+      throw new RemoteError(`${action}: mktemp gave an unexpected path ${staged}`);
+    }
+
+    try {
+      onProgress?.(0, size);
+      for (let offset = 0; offset < size; offset += CHUNK_SIZE) {
+        const data = await source.chunk(offset, Math.min(CHUNK_SIZE, size - offset));
+        await this.writeChunk(target, staged, offset, data, action, signal);
+        onProgress?.(offset + data.byteLength, size);
+      }
+      // Not cancelled once it runs: kubectl killed while the file is written into the target would leave it half
+      // written.
+      await this.exec(target, UPLOAD_COMMIT_SCRIPT, [staged, remotePath, String(size)], action, undefined);
+    } catch (error) {
+      await this.exec(target, UPLOAD_ABORT_SCRIPT, [staged], action).catch(() => {});
+      throw error;
+    }
+  }
+
+  private async writeChunk(
+    target: PodTarget,
+    staged: string,
+    offset: number,
+    data: Uint8Array,
+    action: string,
+    signal: AbortSignal | undefined,
+  ) {
+    const args = execArgs(
+      target,
+      shellCommand(UPLOAD_CHUNK_SCRIPT, [staged, String(offset / CHUNK_BLOCK_SIZE), String(offset + data.byteLength)]),
+      true,
+    );
+    let failure: Error | undefined;
+    for (let attempt = 0; attempt < CHUNK_ATTEMPTS; attempt++) {
+      const result = await this.transfer(target, args, () => ({
+        cwd: this.cwd,
+        input: data,
+        timeoutMs: CHUNK_TIMEOUT_MS,
+        signal,
+      }));
+      if (result.code === 0) {
+        return;
+      }
+      failure = describeFailure(result, action);
+      // A chunk that did not arrive whole (6) is written again, as is one whose stream broke off.
+      if (result.code !== 6 && !isStreamFailure(result)) {
+        break;
+      }
+    }
+    throw failure;
   }
 
   /**
@@ -362,49 +548,171 @@ export class PodFileSystem {
    * its length and read again when it fails. One long stream of a large file is what a proxy in front of the API
    * server cuts most often; a chunk that breaks off costs only that chunk. Without `dd` in the container, the file
    * comes in one stream.
+   *
+   * The chunks go into a part file next to `localPath`. A download that fails or is cancelled leaves it, so that a
+   * later download of the same file to the same `localPath` can resume, when the file in the container has the same
+   * size and time of change and the last block of the part file matches it.
    */
-  async downloadFile(target: PodTarget, remotePath: string, localPath: string, onProgress?: TransferProgress) {
-    const info = (await this.exec(target, FILE_INFO_SCRIPT, [remotePath], `Cannot download ${remotePath}`)).toString(
-      "utf8",
-    );
-    const [sizeText, tool] = info.trim().split(/\s+/);
+  async downloadFile(target: PodTarget, remotePath: string, localPath: string, options: DownloadOptions = {}) {
+    const { onProgress, signal } = options;
+    const info = (
+      await this.exec(target, FILE_INFO_SCRIPT, [remotePath], `Cannot download ${remotePath}`, QUICK_TIMEOUT_MS, signal)
+    ).toString("utf8");
+    const [sizeText, tool, modifiedText] = info.trim().split(/\s+/);
     const size = Number(sizeText);
     if (!Number.isFinite(size)) {
       throw new RemoteError(`Cannot download ${remotePath}: cannot read its size`);
     }
+    const modified = modifiedText && modifiedText !== "-" ? Number(modifiedText) : undefined;
 
-    await this.writeLocal(localPath, async (partPath) => {
-      if (tool !== "dd") {
-        await this.downloadStream(target, remotePath, partPath);
+    if (tool !== "dd") {
+      await this.writeLocal(localPath, async (partPath) => {
+        await this.downloadStream(target, remotePath, partPath, signal);
         onProgress?.(size, size);
-        return;
+      });
+      return;
+    }
+
+    if (this.downloading.has(localPath)) {
+      throw new RemoteError(`${localPath} is being downloaded already`);
+    }
+    this.downloading.add(localPath);
+    let partPath: string | undefined;
+    try {
+      const prepared = await this.preparePart(target, remotePath, localPath, size, modified, options);
+      partPath = prepared.partPath;
+      await this.downloadChunks(target, remotePath, partPath, prepared.offset, size, options);
+      await rename(partPath, localPath);
+      await this.partials.delete(localPath);
+    } catch (error) {
+      // A part file without a whole block cannot be resumed.
+      const partSize = partPath ? (await stat(partPath).catch(() => undefined))?.size : undefined;
+      if (partPath && (partSize ?? 0) < CHUNK_BLOCK_SIZE) {
+        await rm(partPath, { force: true });
+        await this.partials.delete(localPath);
       }
-      const handle = await open(partPath, "w");
-      try {
-        onProgress?.(0, size);
-        for (let offset = 0; offset < size; offset += CHUNK_SIZE) {
-          const chunk = await this.readChunk(target, remotePath, offset, Math.min(CHUNK_SIZE, size - offset));
-          await handle.write(chunk);
-          onProgress?.(offset + chunk.length, size);
-        }
-      } finally {
-        await handle.close();
-      }
-    });
+      throw error;
+    } finally {
+      this.downloading.delete(localPath);
+    }
   }
 
-  private async readChunk(target: PodTarget, remotePath: string, offset: number, length: number): Promise<Buffer> {
+  /** The part file to download into and where to start in it, after what an earlier download of the file left. */
+  private async preparePart(
+    target: PodTarget,
+    remotePath: string,
+    localPath: string,
+    size: number,
+    modified: number | undefined,
+    options: DownloadOptions,
+  ) {
+    const previous = await this.partials.get(localPath);
+    if (previous) {
+      const partSize = (await stat(previous.partPath)).size;
+      // Whole blocks only, as dd reads them.
+      const offset = Math.min(Math.floor(partSize / CHUNK_BLOCK_SIZE) * CHUNK_BLOCK_SIZE, size);
+      const sameFile =
+        previous.clusterId === target.clusterId &&
+        previous.namespace === target.namespace &&
+        previous.remotePath === remotePath &&
+        previous.size === size &&
+        previous.modified === modified;
+      if (sameFile && offset >= CHUNK_BLOCK_SIZE && options.askResume) {
+        const choice = await options.askResume(previous, offset);
+        if (choice === "cancel") {
+          throw new TransferCancelled();
+        }
+        if (choice === "resume") {
+          return { partPath: previous.partPath, offset };
+        }
+      }
+      await rm(previous.partPath, { force: true });
+      await this.partials.delete(localPath);
+    }
+
+    // A part file that no download of this extension left is not touched.
+    let partPath = `${localPath}.part`;
+    const taken = await stat(partPath).then(
+      () => true,
+      () => false,
+    );
+    if (taken) {
+      partPath = `${localPath}.${randomBytes(4).toString("hex")}.part`;
+    }
+    await this.partials.set({
+      localPath,
+      partPath,
+      clusterId: target.clusterId,
+      namespace: target.namespace,
+      pod: target.pod,
+      container: target.container,
+      remotePath,
+      size,
+      modified,
+    });
+    return { partPath, offset: 0 };
+  }
+
+  private async downloadChunks(
+    target: PodTarget,
+    remotePath: string,
+    partPath: string,
+    start: number,
+    size: number,
+    { onProgress, signal }: DownloadOptions,
+  ) {
+    let offset = start;
+    const handle = await open(partPath, offset > 0 ? "r+" : "w");
+    try {
+      if (offset > 0 && !(await this.partMatches(target, remotePath, handle, offset, signal))) {
+        console.warn(`[pod-file-browser] ${partPath} does not match ${remotePath}; downloading it from the start`);
+        offset = 0;
+      }
+      await handle.truncate(offset);
+      onProgress?.(offset, size);
+      for (; offset < size; offset += CHUNK_SIZE) {
+        const chunk = await this.readChunk(target, remotePath, offset, Math.min(CHUNK_SIZE, size - offset), signal);
+        await handle.write(chunk, 0, chunk.length, offset);
+        onProgress?.(offset + chunk.length, size);
+      }
+    } finally {
+      await handle.close();
+    }
+  }
+
+  /** Whether the last whole block before `offset` of the part file is the same in the container. */
+  private async partMatches(
+    target: PodTarget,
+    remotePath: string,
+    handle: FileHandle,
+    offset: number,
+    signal: AbortSignal | undefined,
+  ) {
+    const blockStart = offset - CHUNK_BLOCK_SIZE;
+    const remote = await this.readChunk(target, remotePath, blockStart, CHUNK_BLOCK_SIZE, signal);
+    const local = Buffer.alloc(CHUNK_BLOCK_SIZE);
+    const { bytesRead } = await handle.read(local, 0, CHUNK_BLOCK_SIZE, blockStart);
+    return bytesRead === CHUNK_BLOCK_SIZE && local.equals(remote);
+  }
+
+  private async readChunk(
+    target: PodTarget,
+    remotePath: string,
+    offset: number,
+    length: number,
+    signal: AbortSignal | undefined,
+  ): Promise<Buffer> {
     const args = execArgs(
       target,
       shellCommand(CHUNK_SCRIPT, [
         remotePath,
         String(offset / CHUNK_BLOCK_SIZE),
-        String(CHUNK_SIZE / CHUNK_BLOCK_SIZE),
+        String(Math.ceil(length / CHUNK_BLOCK_SIZE)),
       ]),
     );
     let failure: Error | undefined;
     for (let attempt = 0; attempt < CHUNK_ATTEMPTS; attempt++) {
-      const result = await this.transfer(target, args, () => ({ cwd: this.cwd, timeoutMs: CHUNK_TIMEOUT_MS }));
+      const result = await this.transfer(target, args, () => ({ cwd: this.cwd, timeoutMs: CHUNK_TIMEOUT_MS, signal }));
       if (result.code === 0 && result.stdout.length >= length) {
         // A file that grew since its size was read gives more; the download keeps the size it started with.
         return result.stdout.subarray(0, length);
@@ -422,21 +730,25 @@ export class PodFileSystem {
     throw failure;
   }
 
-  private async downloadStream(target: PodTarget, remotePath: string, partPath: string) {
+  private async downloadStream(target: PodTarget, remotePath: string, partPath: string, signal?: AbortSignal) {
     let output: WriteStream | undefined;
-    const result = await this.transfer(target, execArgs(target, shellCommand(CAT_SCRIPT, [remotePath])), async () => {
+    let result: RunResult;
+    try {
+      result = await this.transfer(target, execArgs(target, shellCommand(CAT_SCRIPT, [remotePath])), async () => {
+        await this.closeStream(output);
+        output = createWriteStream(partPath);
+        return { cwd: this.cwd, output, signal };
+      });
+    } finally {
       await this.closeStream(output);
-      output = createWriteStream(partPath);
-      return { cwd: this.cwd, output };
-    });
-    await this.closeStream(output);
+    }
     if (result.code !== 0) {
       throw describeFailure(result, `Cannot download ${remotePath}`);
     }
   }
 
   /** Writes the directory as a gzipped tar archive; the container needs `tar`. */
-  async downloadDirectory(target: PodTarget, remotePath: string, localPath: string) {
+  async downloadDirectory(target: PodTarget, remotePath: string, localPath: string, signal?: AbortSignal) {
     await this.writeLocal(localPath, async (partPath) => {
       let written: Promise<void> | undefined;
       const result = await this.transfer(
@@ -447,9 +759,13 @@ export class PodFileSystem {
           await written?.catch(() => {});
           const gzip = createGzip();
           written = pipeline(gzip, createWriteStream(partPath));
-          return { cwd: this.cwd, output: gzip };
+          return { cwd: this.cwd, output: gzip, signal };
         },
-      );
+      ).catch(async (error: unknown) => {
+        // A cancelled transfer destroys the gzip stream; its file is closed before writeLocal removes it.
+        await written?.catch(() => {});
+        throw error;
+      });
       if (result.code !== 0) {
         await written?.catch(() => {});
         throw describeFailure(result, `Cannot archive ${remotePath}`);
@@ -460,7 +776,13 @@ export class PodFileSystem {
 
   private async closeStream(stream: WriteStream | undefined) {
     if (stream && !stream.closed) {
-      await new Promise<void>((resolve) => stream.end(() => resolve()));
+      // A cancelled transfer destroys the stream; its file is closed once "close" comes.
+      await new Promise<void>((resolve) => {
+        stream.once("close", () => resolve());
+        if (!stream.destroyed) {
+          stream.end();
+        }
+      });
     }
   }
 
